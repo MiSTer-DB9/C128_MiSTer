@@ -183,7 +183,13 @@ module emu
    input   [7:0] USER_IN,
    output  [7:0] USER_OUT,
 
-   input         OSD_STATUS
+   input         OSD_STATUS,
+
+   input   [5:0] LFB_FMT,
+   input  [31:0] LFB_BASE,
+   input  [11:0] LFB_WIDTH,
+   input  [11:0] LFB_HEIGHT,
+   input  [13:0] LFB_STRIDE
 );
 
 
