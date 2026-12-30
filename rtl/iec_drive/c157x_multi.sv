@@ -24,6 +24,9 @@ module c157x_multi #(parameter PARPORT=1,DRIVES=2)
 	input   [N:0] img_mounted,
 	input         img_readonly,
 	input  [31:0] img_size,
+	input   [3:0] img_type,
+	input   [2:0] rpm,
+	input         wobble,
 	input   [N:0] img_ds,
 	input   [N:0] img_gcr,
 	input   [N:0] img_mfm,
@@ -42,6 +45,7 @@ module c157x_multi #(parameter PARPORT=1,DRIVES=2)
 	output        iec_fclk_o,
 
 	// parallel bus
+	input         par_force,
 	input   [7:0] par_data_i,
 	input         par_stb_i,
 	output  [7:0] par_data_o,
@@ -59,6 +63,16 @@ module c157x_multi #(parameter PARPORT=1,DRIVES=2)
 	input   [7:0] sd_buff_dout,
 	output  [7:0] sd_buff_din[NDR],
 	input         sd_buff_wr,
+
+	output [N:0] ddr_req,
+	output [N:0][28:0] ddr_addr,
+	output [N:0][5:0] ddr_words,
+	output [N:0] ddr_write, ddr_pack_we,
+	output [N:0][4:0] ddr_pack_addr,
+	output [N:0][63:0] ddr_pack_data,
+	input  [N:0] ddr_ready,
+	input  [N:0] ddr_valid,
+	input [N:0][63:0] ddr_data,
 
 	// input   [1:0] rom_sel,
 	// input  [14:0] rom_addr,
@@ -205,7 +219,7 @@ assign     par_stb_o = &{par_stb_d | ~ext_en};
 always_comb begin
 	par_data_o = 8'hFF;
  	for(int i=0; i<NDR; i=i+1) begin
-	 	ext_en[i] = /*rom_sz[drv_mode[i]][1] &*/ empty8k[i] & |PARPORT & ~&drv_mode[i] & ~reset_drv[i];
+		ext_en[i] = (empty8k[i] | par_force) & |PARPORT & ~&drv_mode[i] & ~reset_drv[i];
 		if (ext_en[i]) par_data_o = par_data_o & par_data_d[i];
 	end
 end
@@ -233,6 +247,9 @@ generate
 			.img_mounted(img_mounted[i]),
 			.img_readonly(img_readonly),
 			.img_size(img_size),
+			.img_type(img_type),
+			.rpm(rpm),
+			.wobble(wobble),
 			.img_ds(img_ds[i]),
 			.img_gcr(img_gcr[i]),
 			.img_mfm(img_mfm[i]),
@@ -254,6 +271,7 @@ generate
 			.par_stb_o(par_stb_d[i]),
 
 			.ext_en(ext_en[i]),
+			.extram_en(ext_en[i] & empty8k[i]),
 			.rom_addr(mem_a[i]),
 			.rom_data(rom_do[i]),
 
@@ -268,6 +286,16 @@ generate
 			.sd_buff_dout(sd_buff_dout),
 			.sd_buff_din(sd_buff_din[i]),
 			.sd_buff_wr(sd_buff_wr),
+			.ddr_req(ddr_req[i]),
+			.ddr_addr(ddr_addr[i]),
+			.ddr_words(ddr_words[i]),
+			.ddr_write(ddr_write[i]),
+			.ddr_pack_we(ddr_pack_we[i]),
+			.ddr_pack_addr(ddr_pack_addr[i]),
+			.ddr_pack_data(ddr_pack_data[i]),
+			.ddr_ready(ddr_ready[i]),
+			.ddr_valid(ddr_valid[i]),
+			.ddr_data(ddr_data[i]),
 			.out_track(out_track[i]),
 			.out_we(out_we[i])
 		);

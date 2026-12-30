@@ -183,7 +183,13 @@ module emu
    input   [7:0] USER_IN,
    output  [7:0] USER_OUT,
 
-   input         OSD_STATUS
+   input         OSD_STATUS,
+
+   input   [5:0] LFB_FMT,
+   input  [31:0] LFB_BASE,
+   input  [11:0] LFB_WIDTH,
+   input  [11:0] LFB_HEIGHT,
+   input  [13:0] LFB_STRIDE
 );
 
 
@@ -268,7 +274,6 @@ joydb joydb (
 // joystick drive enters as `else if (joy_any_en) USER_OUT = USER_OUT_DRIVE;`.
 // [MiSTer-DB9 END]
 
-assign {DDRAM_CLK, DDRAM_BURSTCNT, DDRAM_ADDR, DDRAM_DIN, DDRAM_BE, DDRAM_RD, DDRAM_WE} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign LED_DISK   = 0;
@@ -282,12 +287,12 @@ assign VGA_SCALER = 0;
 // 0         1         2         3          4         5         6
 // 01234567890123456789012345678901 23456789012345678901234567890123
 // 0123456789ABCDEFGHIJKLMNOPQRSTUV 0123456789ABCDEFGHIJKLMNOPQRSTUV
-// XXXXXXXXXXXXXXXXXXXXXX XXXXXXXXX XXXXXXXXXXXXXXxxxXXXXXXXXXXXXXXX
+// XXXXXXXXXXXXXXXXXXXXXX XXXXXXXXX XXXXXXXXXXXX Xx xXXXXXXXXXXXXXXX
 
 //                                      1         1         1
 // 6     7         8         9          0         1         2
 // 45678901234567890123456789012345 67890123456789012345678901234567
-// XXXXXXXXXXXX      XXXXXXX                XXXXXXXXXXXXXXXXXXXXXXXX
+// XXXXXXXXXXXXXXXXXXXXXXXXX         XX     XXXXXXXXXXXXXXXXXXXXXXXX
 
 // bits assigned bottom up: X=identical options from C64 core, x=different use
 // bits assigned top down: X=C128 core specific options
@@ -297,6 +302,7 @@ localparam CONF_STR = {
    "C128;UART9600:2400;",
    "H7S0,D64G64D71G71D81T64,Mount #8                    ;",
    "H0S1,D64G64D71G71D81T64,Mount #9                    ;",
+   "O[77:76],Mount Write Protected,Off,#8,#9,#8 & #9;",
    "-;",
    "F2,PRGCRTREUTAP;",
    "hAdBR[61],Save cartridge;",
@@ -308,7 +314,7 @@ localparam CONF_STR = {
    "-;",
 
    "P1,Audio & Video;",
-   "HCP1O[106:105],Video Out,Follow 40/80,VIC,VDC;",
+   "HCP1O[106:105],Video Out,Follow 40/80,Side-by-side,VIC-II,VDC;",
    "HCP1O[107],40/80 Display,40 col,80 col;",
    "HCP1-;",
    "P1O[2],Video Standard,PAL,NTSC;",
@@ -380,8 +386,10 @@ localparam CONF_STR = {
    "D7P3O[122:121],Drive #8 5.25\" model,Auto,1541,1571;",
    "D0P3O[120:119],Drive #9 5.25\" model,Auto,1541,1571;",
    "P3-;",
-   "P3O[44],Parallel port,Enabled,Disabled;",
+   "P3O[98:97],Parallel Cable,Auto,On,Off;",
 	"P3O[86:85],Drives OSD,Activity Only,If Mounted,Always,Off;",
+   "P3O[80:78],GCR Drive RPM,300.0,300.1,300.5,301.0,302.0,299.0,299.5,299.9;",
+   "P3O[81],GCR Drive Wobble,Off,On;",
    "P3-;",
    "P3R[6],Reset Disk Drives;",
 
@@ -518,12 +526,13 @@ always @(posedge clk_sys) begin
    reg do_erase = 1;
 
    reset_n <= ~|reset_counter;
+   force_erase <= 0;
 
    if (RESET | status[0] | status[17] | status[123] | buttons[1] | !pll_locked | !rom_loaded) begin
       if(RESET) do_erase <= 1;
       reset_counter <= 100000;
    end
-   else if(prg_reset & !do_erase) begin
+   else if(prg_reset & ~reset_wait) begin
       do_erase <= 1;
       reset_wait <= 1;
       reset_counter <= 255;
@@ -533,7 +542,7 @@ always @(posedge clk_sys) begin
       reset_counter <= 255;
    end
    else if ((ioctl_download || inj_meminit) & ~reset_wait);
-   else if (erasing) force_erase <= 0;
+   else if (erasing);
    else if (!reset_counter) begin
       do_erase <= 0;
       // C64: wait for $FFCF CHRIN
@@ -693,7 +702,8 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
    .ioctl_upload(ioctl_upload),
    .ioctl_din(ioctl_din),
    .ioctl_rd(ioctl_rd),
-   .ioctl_wait(ioctl_req_wr|ioctl_req_rd|reset_wait|prg_reset),
+   // The RAM clear uses the same address counter and write request as file transfers.
+   .ioctl_wait(ioctl_req_wr|ioctl_req_rd|reset_wait|prg_reset|force_erase|erasing),
 
    .info_req(info_req),
    .info(info)
@@ -706,12 +716,13 @@ function auto_config;
       return |st ? st[1] : cfg;
    end
 endfunction
-wire       ciaVersion = auto_config(status[46:45], cfg_chipset);
-wire [1:0] sidVersion = {auto_config(status[16:15], cfg_chipset), auto_config(status[14:13], cfg_chipset)};
-wire       vdcVersion = auto_config(status[126:125], cfg_chipset);
-wire       cpslk_mode = auto_config(status[109:108], cfg_cpslk);
-wire       video_mode = ~auto_config(status[106:105], status[107]);
-wire       pure64     = cfg_force64 | (c128_n & status[112]);
+wire       ciaVersion   = auto_config(status[46:45], cfg_chipset);
+wire [1:0] sidVersion   = {auto_config(status[16:15], cfg_chipset), auto_config(status[14:13], cfg_chipset)};
+wire       vdcVersion   = auto_config(status[126:125], cfg_chipset);
+wire       cpslk_mode   = auto_config(status[109:108], cfg_cpslk);
+wire       side_by_side = status[106:105] == 2'd1;
+wire       video_mode   = status[106:105] == 2'd0 ? ~status[107] : status[106:105] != 2'd3;
+wire       pure64       = cfg_force64 | (c128_n & status[112]);
 
 always @(posedge clk_sys) begin
    reg d4080_sense_d;
@@ -751,6 +762,7 @@ wire load_flt = ioctl_index[5:0] == 7;                                 // OSD "l
 
 wire sysRom;
 wire [4:0] sysRomBank;
+wire force_ultimax;
 wire game;
 wire game_mmu;
 wire exrom;
@@ -800,6 +812,7 @@ cartridge #(
    .exrom(exrom),
    .exrom_in(exrom_mmu),
    .game(game),
+   .force_ultimax(force_ultimax),
    .game_in(game_mmu),
 
    .c128_n(c128_n),
@@ -854,12 +867,17 @@ end
 
 wire        dma_req;
 wire        dma_cycle;
+wire        dma_blocked;
+wire        dma_late_ba;
+wire        dma_final_write;
+wire        reu_cpu_cycle;
 wire [15:0] dma_addr;
 wire  [7:0] dma_dout;
 wire  [7:0] dma_din;
 wire        dma_we;
 wire        ext_cycle;
 
+wire        reu_ram_req;
 wire [24:0] reu_ram_addr;
 wire  [7:0] reu_ram_dout;
 wire        reu_ram_we;
@@ -883,12 +901,16 @@ reu #(
    .dma_req(dma_req),
 
    .dma_cycle(dma_cycle),
+   .dma_blocked(dma_blocked),
+   .dma_late_ba(dma_late_ba),
+   .dma_final_write(dma_final_write),
    .dma_addr(dma_addr),
    .dma_dout(dma_dout),
    .dma_din(dma_din),
    .dma_we(dma_we),
 
    .ram_cycle(ext_cycle),
+   .ram_req(reu_ram_req),
    .ram_addr(reu_ram_addr),
    .ram_dout(reu_ram_dout),
    .ram_din(sdram_data),
@@ -898,14 +920,24 @@ reu #(
    .cpu_dout(c128_data_out),
    .cpu_din(reu_dout),
    .cpu_we(ram_we),
+   .cpu_cycle(reu_cpu_cycle),
    .cpu_cs(IOF),
 
    .irq(reu_irq)
 );
 
 reg ext_cycle_d;
-always @(posedge clk_sys) ext_cycle_d <= ext_cycle;
-wire reu_ram_ce = ~ext_cycle_d & ext_cycle & dma_req;
+reg reu_ram_owned;
+wire ext_cycle_start = ext_cycle & ~ext_cycle_d;
+always @(posedge clk_sys) begin
+   ext_cycle_d <= ext_cycle;
+   // Keep the owner through EXT3 even if reset clears the request.
+   if (ext_cycle_start) reu_ram_owned <= reu_ram_req;
+end
+wire reu_ram_ce = ext_cycle_start & reu_ram_req;
+wire reu_ram_cycle = ext_cycle & (ext_cycle_d ? reu_ram_owned : reu_ram_req);
+wire io_cycle_raw;
+wire io_cycle = io_cycle_raw | (ext_cycle_start & ~reu_ram_req);
 
 // rearrange joystick contacts for c64
 wire [6:0] joyA_int = joy[9:8] ? 7'd0 : {joyA[6:4], joyA[0], joyA[1], joyA[2], joyA[3]};
@@ -963,11 +995,8 @@ reg        erasing;
 
 reg        inj_meminit = 0;
 
-wire       io_cycle;
-reg        io_cycle_ce;
-reg        io_cycle_we;
-reg [24:0] io_cycle_addr;
-reg  [7:0] io_cycle_data;
+reg  [7:0] inj_meminit_data;
+reg        ioctl_ignore;
 
 reg  [6:0] cart_int_rom = 0;
 reg  [1:0] cart_ext_rom = 0;
@@ -1010,58 +1039,27 @@ always @(posedge clk_sys) begin
    reg  [4:0] erase_to;
    reg        old_download;
    reg        erase_cram;
-   reg        io_cycleD;
    reg        old_meminit;
    reg [15:0] inj_end;
-   reg  [7:0] inj_meminit_data;
-   reg  [2:0] rd_cyc;
-   reg        ioctl_rd_en;
    reg [15:0] cart_blk_len;
    reg  [3:0] cart_hdr_cnt;
    reg  [7:0] cart_id_hi;
    reg        prg_reseting;
-   reg        ioctl_ignore;
 
    old_download <= ioctl_download;
-   io_cycleD <= io_cycle;
    cart_hdr_wr <= 0;
 
-   if (~io_cycle & io_cycleD) begin
-      io_cycle_ce <= 1;
-      io_cycle_we <= 0;
-
-      io_cycle_addr <= drive_rom_addr + DRV_ADDR;
-
-      if (tap_io_cycle)
-         io_cycle_addr <= tap_play_addr + TAP_ADDR;
-
-      if (ioctl_req_wr) begin
+   if (io_write) begin
          ioctl_req_wr <= 0;
          ioctl_load_addr <= ioctl_load_addr + 1'b1;
-         if (!load_rom || !ioctl_ignore) begin
-            io_cycle_we <= 1;
-            io_cycle_addr <= ioctl_load_addr;
-            if (erasing) io_cycle_data <= {8{ioctl_load_addr[6]}};
-            else if (inj_meminit) io_cycle_data <= inj_meminit_data;
-            else io_cycle_data <= ioctl_data;
          end
-      end
-
-      if(ioctl_req_rd) begin
-         io_cycle_addr <= ioctl_load_addr;
-         ioctl_rd_en <= 1;
-      end
-   end
-
-   if (io_cycle) {io_cycle_ce, io_cycle_we, ioctl_rd_en} <= 0;
 
    if (ioctl_rd) begin
       if(ioctl_addr == 0) ioctl_load_addr <= CRT_ADDR;
       ioctl_req_rd <= 1;
    end
 
-   rd_cyc <= {rd_cyc[1:0], io_cycle & io_cycle_ce & ioctl_rd_en};
-   if(rd_cyc[2]) begin
+   if (io_read_done) begin
       ioctl_din <= sdram_data;
       ioctl_req_rd <= 0;
       ioctl_load_addr <= ioctl_load_addr + 1'b1;
@@ -1452,6 +1450,31 @@ end
 
 assign SDRAM_CKE  = 1;
 
+// Select at the slot start. The next slot can start immediately after
+// the read result is consumed, so acknowledge only the selected client.
+wire io_available = io_cycle && !cart_mem_req;
+wire io_write = io_available && ioctl_req_wr;
+wire io_read = io_available && !ioctl_req_wr && ioctl_req_rd;
+wire io_stream = io_available && !ioctl_req_wr && !ioctl_req_rd;
+wire io_tape = io_stream && tap_io_cycle && !tap_reset;
+wire io_drive = io_stream && !io_tape && drive_rom_req && drv_loaded;
+wire io_cycle_we = io_write && !(load_rom && ioctl_ignore);
+wire io_cycle_ce = io_cycle_we || io_read || io_tape || io_drive;
+wire [24:0] io_cycle_addr = (io_write || io_read) ? ioctl_load_addr :
+                            io_tape ? tap_play_addr + TAP_ADDR : drive_rom_addr + DRV_ADDR;
+wire [7:0] io_cycle_data = erasing ? {8{ioctl_load_addr[6]}} :
+                           inj_meminit ? inj_meminit_data : ioctl_data;
+
+reg [2:0] upload_pipe = 0, tape_pipe = 0, drive_pipe = 0;
+always @(posedge clk_sys) begin
+   upload_pipe <= {upload_pipe[1:0], io_read};
+   tape_pipe <= tap_reset ? 3'b0 : {tape_pipe[1:0], io_tape};
+   drive_pipe <= {drive_pipe[1:0], io_drive};
+end
+wire io_read_done = upload_pipe[2];
+wire tap_wrreq = tape_pipe[2] && !tap_reset;
+wire drive_rom_wr = drive_pipe[2] && drv_loaded && drive_rom_req;
+
 wire [7:0] sdram_data;
 sdram sdram
 (
@@ -1468,10 +1491,10 @@ sdram sdram
    .clk(clk64),
    .init(~pll_locked),
    .refresh(refresh),
-   .addr( io_cycle ? (cart_mem_req ? cart_addr   : io_cycle_addr ) : ext_cycle ? reu_ram_addr : cart_addr     ),
-   .ce  ( io_cycle ? (cart_mem_req ? cart_ce     : io_cycle_ce   ) : ext_cycle ? reu_ram_ce   : cart_ce       ),
-   .we  ( io_cycle ? (cart_mem_req ? cart_we     : io_cycle_we   ) : ext_cycle ? reu_ram_we   : cart_we       ),
-   .din ( io_cycle ? (cart_mem_req ? cart_wrdata : io_cycle_data ) : ext_cycle ? reu_ram_dout : c128_data_out ),
+   .addr( io_cycle ? (cart_mem_req ? cart_addr   : io_cycle_addr ) : reu_ram_cycle ? reu_ram_addr : cart_addr     ),
+   .ce  ( io_cycle ? (cart_mem_req ? cart_ce     : io_cycle_ce   ) : reu_ram_cycle ? reu_ram_ce   : cart_ce       ),
+   .we  ( io_cycle ? (cart_mem_req ? cart_we     : io_cycle_we   ) : reu_ram_cycle ? reu_ram_we   : cart_we       ),
+   .din ( io_cycle ? (cart_mem_req ? cart_wrdata : io_cycle_data ) : reu_ram_cycle ? reu_ram_dout : c128_data_out ),
    .dout( sdram_data )
 );
 
@@ -1506,6 +1529,8 @@ wire  [7:0] vicR, vicG, vicB;
 
 wire        vdcHsync, vdcVsync;
 wire  [7:0] vdcR, vdcG, vdcB;
+wire  [3:0] vdcPixel;
+wire        vdcPixelCE, vdcActiveH, vdcActiveV;
 
 wire        c64_iec_atn;
 wire        c64_iec_clk_o;
@@ -1523,6 +1548,7 @@ fpga64_sid_iec #(
 `endif
 ) fpga64 (
    .clk32(clk_sys),
+   .pll_locked(pll_locked),
    .clk_vdc(clk_vdc),
 
    .reset_n(reset_n),
@@ -1583,8 +1609,13 @@ fpga64_sid_iec #(
    .vdcR(vdcR),
    .vdcG(vdcG),
    .vdcB(vdcB),
+   .vdcPixel(vdcPixel),
+   .vdcPixelCE(vdcPixelCE),
+   .vdcActiveH(vdcActiveH),
+   .vdcActiveV(vdcActiveV),
 
    .game(game),
+   .force_ultimax(force_ultimax),
    .game_mmu(game_mmu),
    .exrom(exrom),
    .exrom_mmu(exrom_mmu),
@@ -1610,6 +1641,10 @@ fpga64_sid_iec #(
 
    .dma_req(dma_req),
    .dma_cycle(dma_cycle),
+   .dma_blocked(dma_blocked),
+   .dma_late_ba(dma_late_ba),
+   .dma_final_write(dma_final_write),
+   .reu_cpu_cycle(reu_cpu_cycle),
    .dma_addr(dma_addr),
    .dma_dout(dma_dout),
    .dma_din(dma_din),
@@ -1626,7 +1661,7 @@ fpga64_sid_iec #(
    .pot3(pd34_mode[1] ? paddle_3 : pd34_mode[0] ? mouse_x : {8{joyB_c64[5]}}),
    .pot4(pd34_mode[1] ? paddle_4 : pd34_mode[0] ? mouse_y : {8{joyB_c64[6]}}),
 
-   .io_cycle(io_cycle),
+   .io_cycle(io_cycle_raw),
    .ext_cycle(ext_cycle),
    .refresh(refresh),
 
@@ -1730,10 +1765,18 @@ endfunction
 
 wire        drive_rom_req;
 wire [18:0] drive_rom_addr;
-reg         drive_rom_wr;
 
 wire [7:0] drive_track[2];
 wire [1:0] drive_we;
+
+wire par_on = (status[98:97] == 1);
+wire drive_readonly = img_readonly | (img_mounted[0] & status[76]) |
+                                      (img_mounted[1] & status[77]);
+wire clk_single;
+wire [1:0] drive_ddr_rd, drive_ddr_we, drive_ddr_busy, drive_ddr_ready;
+wire [1:0][28:0] drive_ddr_addr;
+wire [1:0][7:0] drive_ddr_burst;
+wire [1:0][63:0] drive_ddr_wdata;
 
 iec_drive iec_drive
 (
@@ -1756,12 +1799,15 @@ iec_drive iec_drive
 
    .img_mounted(img_mounted),
    .img_size(img_size),
-   .img_readonly(img_readonly),
+   .img_readonly(drive_readonly),
    .img_type(ioctl_index[9:6]),
+   .rpm(status[80:78]),
+   .wobble(status[81]),
 
    .led(drive_led),
    .disk_ready(disk_ready),
 
+   .par_force(par_on),
    .par_data_i(drive_par_i),
    .par_stb_i(drive_stb_i),
    .par_data_o(drive_par_o),
@@ -1779,6 +1825,11 @@ iec_drive iec_drive
    .sd_buff_din(sd_buff_din),
    .sd_buff_wr(sd_buff_wr),
 
+   .clk_video(clk_single),
+   .ddr_rd(drive_ddr_rd), .ddr_we(drive_ddr_we), .ddr_addr(drive_ddr_addr),
+   .ddr_burst(drive_ddr_burst), .ddr_wdata(drive_ddr_wdata),
+   .ddr_busy(drive_ddr_busy), .ddr_ready(drive_ddr_ready), .ddr_data(DDRAM_DOUT),
+
    .out_track(drive_track),
    .out_we(drive_we),
 
@@ -1788,23 +1839,6 @@ iec_drive iec_drive
    .rom_data(sdram_data),
    .rom_wr(drive_rom_wr)
 );
-
-always @(posedge clk_sys) begin
-   reg io_cycleD;
-   reg [1:0] drive_rom_cycle;
-
-   io_cycleD <= io_cycle;
-   drive_rom_wr <= 0;
-
-   if (drive_rom_req && !io_cycleD && io_cycle && !ioctl_req_wr && !tap_io_cycle && drv_loaded)
-      drive_rom_cycle <= 2'd2;
-
-   if (drive_rom_cycle) begin
-      drive_rom_cycle <= drive_rom_cycle - 2'd1;
-      if (drive_rom_cycle == 1)
-         drive_rom_wr <= 1;
-   end
-end
 
 reg drive_ce;
 always @(posedge clk_sys) begin
@@ -1821,7 +1855,7 @@ always @(posedge clk_sys) begin
    end
 end
 
-wire disk_parport = ~status[44];
+wire disk_parport = (status[98:97] == 0) | par_on;
 
 reg disk_access;
 always @(posedge clk_sys) begin
@@ -1892,6 +1926,80 @@ wire IEC_USER_OUT_2, IEC_USER_OUT_4, IEC_USER_OUT_6;
 //assign USER_OUT[3] = (reset_n & ~status[6]) | ~ext_iec_en;
 //assign USER_OUT[5] = c64_iec_atn | ~ext_iec_en;
 
+wire single_disable, single_field;
+wire [7:0] single_r, single_g, single_b;
+wire single_hs, single_vs, single_de, single_ce;
+wire sbs_ce, sbs_hs, sbs_vs, sbs_hb, sbs_vb;
+wire [23:0] sbs_rgb, sbs_gamma_rgb;
+wire [23:0] sbs_overlay_rgb;
+wire [1:0] ovl_color;
+wire sbs_gamma_hs, sbs_gamma_vs, sbs_gamma_de;
+wire [9:0] sbs_height;
+wire [12:0] single_arx, single_ary;
+// The VIC panel repeats each native pixel twice horizontally. HDMI repeats
+// both panels twice vertically, giving VIC 2x2 and standard VDC 1x2 pixels.
+assign VIDEO_ARX = side_by_side ? (13'h1000 | 13'd1536) : single_arx;
+assign VIDEO_ARY = side_by_side ? (13'h1000 | {2'b00, sbs_height, 1'b0}) : single_ary;
+wire [21:0] sbs_gamma_bus;
+assign sbs_gamma_bus[20:0] = gamma_bus[20:0];
+reg sbs_gamma_ce;
+// Both paths use the existing video PLL. In dual mode it follows the VIC
+// PLL configuration and phase reference, just as the VIC-only path does.
+assign CLK_VIDEO = clk_single;
+
+wire video_ddr_busy, video_ddr_ready, video_ddr_rd, video_ddr_we;
+wire [7:0] video_ddr_burst, video_ddr_be;
+wire [28:0] video_ddr_addr;
+wire [63:0] video_ddr_data;
+
+iec_ddram_arbiter ddram_arbiter (
+   .clk(clk_single),
+   .video_rd(video_ddr_rd), .video_we(video_ddr_we),
+   .video_addr(video_ddr_addr), .video_burst(video_ddr_burst), .video_be(video_ddr_be),
+   .video_data(video_ddr_data), .video_busy(video_ddr_busy), .video_ready(video_ddr_ready),
+   .drive_rd(drive_ddr_rd), .drive_we(drive_ddr_we), .drive_addr(drive_ddr_addr),
+   .drive_burst(drive_ddr_burst), .drive_data(drive_ddr_wdata),
+   .drive_busy(drive_ddr_busy), .drive_ready(drive_ddr_ready),
+   .ddr_busy(DDRAM_BUSY), .ddr_ready(DDRAM_DOUT_READY),
+   .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
+   .ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_be(DDRAM_BE), .ddr_data(DDRAM_DIN)
+);
+
+video_side_by_side dual_video (
+   .reset(RESET | !pll_locked),
+   .clk_vic(clk_sys), .clk_video(clk_single), .clk_vdc(clk_vdc),
+   .vic_hs(vicHsync), .vic_vs(vicVsync), .vic_rgb({vicR, vicG, vicB}),
+   .vdc_ce(vdcPixelCE), .vdc_h(vdcActiveH), .vdc_v(vdcActiveV),
+   .vdc_pixel(vdcPixel), .palette(status[116:113]),
+   .ce(sbs_ce), .hs(sbs_hs), .vs(sbs_vs), .hb(sbs_hb), .vb(sbs_vb),
+   .rgb(sbs_rgb), .height(sbs_height),
+   .ddr_clk(DDRAM_CLK), .ddr_busy(video_ddr_busy), .ddr_burst(video_ddr_burst),
+   .ddr_addr(video_ddr_addr), .ddr_din(video_ddr_data), .ddr_be(video_ddr_be),
+   .ddr_rd(video_ddr_rd), .ddr_we(video_ddr_we),
+   .ddr_dout(DDRAM_DOUT), .ddr_ready(video_ddr_ready)
+);
+
+assign sbs_overlay_rgb = ovl_color == 2'd1 ? 24'h00FF00 :
+                         ovl_color == 2'd2 ? 24'hFFFF00 :
+                         ovl_color == 2'd3 ? 24'hFF0000 : sbs_rgb;
+
+gamma_fast dual_gamma (
+   .clk_vid(clk_single), .ce_pix(sbs_ce), .gamma_bus(sbs_gamma_bus),
+   .HSync(sbs_hs), .VSync(sbs_vs), .HBlank(sbs_hb), .VBlank(sbs_vb),
+   .DE(!sbs_hb && !sbs_vb), .RGB_in(sbs_overlay_rgb),
+   .HSync_out(sbs_gamma_hs), .VSync_out(sbs_gamma_vs),
+   .HBlank_out(), .VBlank_out(), .DE_out(sbs_gamma_de),
+   .RGB_out(sbs_gamma_rgb)
+);
+always @(posedge clk_single) sbs_gamma_ce <= sbs_ce;
+assign {VGA_R, VGA_G, VGA_B} = side_by_side ? sbs_gamma_rgb : {single_r, single_g, single_b};
+assign VGA_HS = side_by_side ? sbs_gamma_hs : single_hs;
+assign VGA_VS = side_by_side ? sbs_gamma_vs : single_vs;
+assign vga_de = side_by_side ? sbs_gamma_de : single_de;
+assign CE_PIXEL = side_by_side ? sbs_gamma_ce : single_ce;
+assign VGA_F1 = !side_by_side && single_field;
+assign VGA_DISABLE = !side_by_side && single_disable;
+
 wire hblank;
 wire vblank;
 wire ilace;
@@ -1927,16 +2035,16 @@ video_switch video_switch
    .vdcG(vdcG),
    .vdcB(vdcB),
 
-   .clk_video(CLK_VIDEO),
+   .clk_video(clk_single),
    .ce_pix(ce_pix),
    .selected(video_sel),
-   .vga_disable(VGA_DISABLE),
+   .vga_disable(single_disable),
    .hsync(hsync_out),
    .vsync(vsync_out),
    .hblank(hblank),
    .vblank(vblank),
    .ilace(ilace),
-   .field1(VGA_F1),
+   .field1(single_field),
    .r(r),
    .g(g),
    .b(b)
@@ -1944,7 +2052,7 @@ video_switch video_switch
 
 wire scandoubler = status[10:8] || forced_scandoubler;
 
-assign VGA_SL    = (status[10:8] > 1) ? status[9:8] - 2'd1 : 2'd0;
+assign VGA_SL    = !side_by_side && (status[10:8] > 1) ? status[9:8] - 2'd1 : 2'd0;
 
 reg [9:0] vcrop;
 reg wide;
@@ -1974,11 +2082,13 @@ video_freak video_freak
 (
    .*,
    .VGA_DE_IN(vga_de),
+   .VIDEO_ARX(single_arx),
+   .VIDEO_ARY(single_ary),
    .ARX((!ar) ? (wide ? 12'd680 : 12'd800) : (ar - 1'd1)),
    .ARY((!ar) ? 12'd600 : 12'd0),
-   .CROP_SIZE(vcrop_en ? (vcrop<<ilace) : 10'd0),
+   .CROP_SIZE(vcrop_en && !side_by_side ? (vcrop<<ilace) : 10'd0),
    .CROP_OFF(0),
-   .SCALE(status[31:30])
+   .SCALE(side_by_side ? 3'd2 : {1'b0, status[31:30]})
 );
 
 wire freeze_sync;
@@ -2002,13 +2112,13 @@ assign HDMI_BOB_DEINT = 0;
 //  - track number: Full tracks and half tracks (e.g. 33.5)
 //  - drive number: (#8, #9)
 //  - auto adjusts for pal/ntsc
-wire [1:0] ovl_color;
+// Follow the selected output timing so the overlay also reaches dual video.
 
 drv_overlay drv_ovl (
-	.clk(CLK_VIDEO),
-	.ce(ce_pix),
-	.hblank(hblank),
-	.vblank(vblank),
+	.clk(clk_single),
+	.ce(side_by_side ? sbs_ce : ce_pix),
+	.hblank(side_by_side ? sbs_hb : hblank),
+	.vblank(side_by_side ? sbs_vb : vblank),
 
 	.drive_osd_mode(status[86:85]),
 	.ntsc(ntsc),
@@ -2023,7 +2133,7 @@ drv_overlay drv_ovl (
 
 video_mixer #(.GAMMA(1)) video_mixer
 (
-   .CLK_VIDEO(CLK_VIDEO),
+   .CLK_VIDEO(clk_single),
 
    .hq2x(status[10:8] == 3'b001),
    .scandoubler(scandoubler),
@@ -2041,13 +2151,13 @@ video_mixer #(.GAMMA(1)) video_mixer
    .HDMI_FREEZE(HDMI_FREEZE),
    .freeze_sync(freeze_sync),
 
-   .CE_PIXEL(CE_PIXEL),
-   .VGA_R(VGA_R),
-   .VGA_G(VGA_G),
-   .VGA_B(VGA_B),
-   .VGA_VS(VGA_VS),
-   .VGA_HS(VGA_HS),
-   .VGA_DE(vga_de)
+   .CE_PIXEL(single_ce),
+   .VGA_R(single_r),
+   .VGA_G(single_g),
+   .VGA_B(single_b),
+   .VGA_VS(single_vs),
+   .VGA_HS(single_hs),
+   .VGA_DE(single_de)
 );
 
 wire        opl_en = status[12];
@@ -2173,33 +2283,20 @@ wire       tape_play;
 
 reg [24:0] tap_play_addr;
 reg [24:0] tap_last_addr;
-reg  [1:0] tap_wrreq;
 wire       tap_wrfull;
 reg  [1:0] tap_version;
 reg        tap_start;
 
 always @(posedge clk_sys) begin
-   reg io_cycleD;
-   reg read_cyc;
-
-   io_cycleD <= io_cycle;
-   tap_wrreq <= tap_wrreq << 1;
-
    if(tap_reset) begin
       //C1530 module requires one more byte at the end due to fifo early check.
       tap_last_addr <= tap_download ? ioctl_addr+2'd2 : 25'd0;
       tap_play_addr <= 0;
       tap_start     <= ~status[39] & tap_download;
-      read_cyc      <= 0;
    end
    else begin
       tap_start <= 0;
-      if (~io_cycle & io_cycleD & tap_io_cycle) read_cyc <= 1;
-      if (io_cycle & io_cycleD & read_cyc) begin
-         tap_play_addr <= tap_play_addr + 1'd1;
-         read_cyc <= 0;
-         tap_wrreq[0] <= 1;
-      end
+      if (tap_wrreq) tap_play_addr <= tap_play_addr + 1'd1;
    end
 end
 
@@ -2218,7 +2315,7 @@ c1530 c1530
    .wav_mode(1'b0),
    .tap_version(tap_version),
    .host_tap_in(sdram_data),
-   .host_tap_wrreq(tap_wrreq[1]),
+   .host_tap_wrreq(tap_wrreq),
    .tap_fifo_wrfull(tap_wrfull),
    .tap_fifo_error(cass_finish),
    .cass_read(cass_read),
@@ -2283,7 +2380,7 @@ always_comb begin
    drive_stb_i = 1;
    USER_OUT    = 8'hFF;
 
-   if(disk_parport & disk_access) begin
+   if(par_on | (disk_parport & disk_access)) begin
       drive_par_i = pb_o;
       drive_stb_i = pc2_n_o;
       pb_i        = drive_par_o;

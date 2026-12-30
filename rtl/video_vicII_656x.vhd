@@ -38,6 +38,7 @@ entity video_vicii_656x is
 		baSync : in std_logic;
 		ba: out std_logic;
 		ba_dma : out std_logic;
+		ba_write_ok : out std_logic;
 
 		mode6569 : in std_logic; -- PAL 63 cycles and 312 lines
 		mode6567old : in std_logic; -- old NTSC 64 cycles and 262 line
@@ -62,6 +63,11 @@ entity video_vicii_656x is
 		do: out unsigned(7 downto 0);
 
 		vicAddr: out unsigned(13 downto 0);
+		-- 6569 mixed g-access: addresses for the previous and current BMM
+		-- mode, valid when vicFetchMix = '1' (see fpga64_buslogic)
+		vicAddrFrom: out unsigned(13 downto 0);
+		vicAddrTo: out unsigned(13 downto 0);
+		vicFetchMix: out std_logic;
 		irq_n: out std_logic;
 
 		-- Video output
@@ -123,7 +129,6 @@ architecture rtl of video_vicii_656x is
 	signal baSprite15 : std_logic;
 	signal baSprite26 : std_logic;
 	signal baSprite37 : std_logic;
-	signal baSpriteLast : std_logic;
 
 -- Memory refresh cycles
    signal refresh : std_logic;
@@ -145,10 +150,12 @@ architecture rtl of video_vicii_656x is
 	-- mode
 	signal BMM: std_logic; -- Bitmap mode
 	signal BMMDelay: std_logic;
+	signal BMMPrev: std_logic; -- BMM as it was during the previous cycle's g-access
+	signal ECMPrev: std_logic; -- ECM as it was during the previous cycle's g-access
 	signal ECM: std_logic; -- Extended color mode
 	signal ECMDelay: std_logic;
 	signal MCM: std_logic; -- Multi color mode
-	signal MCMDelay: std_logic;
+	signal MCMColor: std_logic;
 	signal DEN: std_logic; -- DMA enable
 	signal RSEL: std_logic; -- Visible rows selection (24/25)
 	signal CSEL: std_logic; -- Visible columns selection (38/40)
@@ -180,6 +187,12 @@ architecture rtl of video_vicii_656x is
 -- Address generator
 	signal vicAddrReg : unsigned(13 downto 0);
 	signal vicAddrLoc : unsigned(13 downto 0);
+	signal vicAddrFromReg : unsigned(13 downto 0);
+	signal vicAddrFromLoc : unsigned(13 downto 0);
+	signal vicAddrToReg : unsigned(13 downto 0);
+	signal vicAddrToLoc : unsigned(13 downto 0);
+	signal fetchMixReg : std_logic;
+	signal fetchMixLoc : std_logic;
 
 -- Address counters
 	signal ColCounter: unsigned(9 downto 0) := (others => '0'); -- VC
@@ -292,6 +305,9 @@ begin
 -- -----------------------------------------------------------------------
 	ba <= baLoc or turbo_state_s(0) or turbo_state_s(1);
 	vicAddr <= vicAddrReg when registeredAddress else vicAddrLoc;
+	vicAddrFrom <= vicAddrFromReg when registeredAddress else vicAddrFromLoc;
+	vicAddrTo <= vicAddrToReg when registeredAddress else vicAddrToLoc;
+	vicFetchMix <= fetchMixReg when registeredAddress else fetchMixLoc;
 	irq_n <= not IRQ;
 	turbo_state <= turbo_state_s(0) or turbo_state_s(1);
 	ko <= k_reg;
@@ -426,19 +442,15 @@ vicStateMachine: process(clk)
 					when cycleChar =>
 						if rasterX(9 downto 3) = "0101000" then
 							if mode6569 = '1' or mode6572 = '1' then -- PAL/PAL-N
-							vicCycle <= cycleCalcSprites;
-						end if;
+								vicCycle <= cycleCalcSprites;
+							end if;
 							if mode6567R8  = '1' or mode6567old = '1' then -- New/Old NTSC
 								vicCycle <= cycleIdle1;
 							end if;
 						end if;
-					when cycleIdle1 =>
-						if mode6567R8  = '1' then
-							vicCycle <= cycleIdle2; -- New NTSC - 2 extra idle cycles (65 cycles/line)
-						else
-							vicCycle <= cycleCalcSprites; -- Old NTSC - 1 extra idle cycle (64 cycles/line)
-						end if;
-					when cycleIdle2 => vicCycle <= cycleCalcSprites;
+					-- NTSC adds an idle cycle before sprite 0; 6567R8 also adds one after sprite 7.
+					when cycleIdle1 => vicCycle <= cycleCalcSprites;
+					when cycleIdle2 => vicCycle <= cycleRefresh1;
 					when cycleCalcSprites => vicCycle <= cycleSpriteBa1;
 					when cycleSpriteBa1   => vicCycle <= cycleSpriteBa2;
 					when cycleSpriteBa2   => vicCycle <= cycleSpriteBa3;
@@ -454,6 +466,9 @@ vicStateMachine: process(clk)
 						vicCycle <= cycleSpriteA;
 						if sprite = 7 then
 							vicCycle <= cycleRefresh1;
+							if mode6567R8 = '1' then
+								vicCycle <= cycleIdle2;
+							end if;
 						end if;
 					when others =>
 						null;
@@ -483,31 +498,73 @@ vicStateMachine: process(clk)
 -- Address generator
 -- -----------------------------------------------------------------------
 	process(phi, vicCycle, sprite, shiftChars, idle,
-			VM, CB, ECM, BMM, nextChar, colCounter, rowCounter, MPtr, MCnt,
-			MDMA_next, refreshCounter)
+			VM, CB, ECM, BMM, ECMPrev, BMMPrev, variant, nextChar, colCounter, rowCounter, MPtr, MCnt,
+			MDMA_next, refreshCounter, mode6567R8)
+		variable bitmapAddr : unsigned(13 downto 0);
+		variable charAddr : unsigned(13 downto 0);
+		variable fetchECM : std_logic;
 	begin
+		fetchECM := ECMPrev;
+		if variant = "00" then
+			fetchECM := ECM;
+		end if;
+		bitmapAddr := CB(13) & colCounter & rowCounter;
+		charAddr := CB & nextChar(7 downto 0) & rowCounter;
+
+		vicAddrFromLoc <= (others => '1');
+		vicAddrToLoc <= (others => '1');
+		fetchMixLoc <= '0';
+
 		--
 		-- Default case ($3FFF fetches)
 		vicAddrLoc <= (others => '1');
 		if (idle = '0')
 		and shiftChars then
-			if BMM = '1' then
-				vicAddrLoc <= CB(13) & colCounter & rowCounter;
+			-- HMOS uses the previous $D011 for the graphics fetch.
+			-- NMOS also selects bitmap immediately on a rising BMM.
+			if BMMPrev = '1' or (variant = "00" and BMM = '1') then
+				vicAddrLoc <= bitmapAddr;
 			else
-				vicAddrLoc <= CB & nextChar(7 downto 0) & rowCounter;
+				vicAddrLoc <= charAddr;
+			end if;
+
+			-- 6569 (NMOS): when BMM changes, a RAM -> char ROM switch makes the
+			-- char ROM see the low address byte of the previous mode. The bus
+			-- logic knows the bank/ROM mapping, so hand it both addresses.
+			if BMMPrev = '1' then
+				vicAddrFromLoc <= bitmapAddr;
+			else
+				vicAddrFromLoc <= charAddr;
+			end if;
+			if ECMPrev = '1' then
+				vicAddrFromLoc(10 downto 9) <= "00";
+			end if;
+			if BMM = '1' then
+				vicAddrToLoc <= bitmapAddr;
+			else
+				vicAddrToLoc <= charAddr;
+			end if;
+			if ECM = '1' then
+				vicAddrToLoc(10 downto 9) <= "00";
+			end if;
+			if variant = "00" and BMM /= BMMPrev and phi = '0' then
+				fetchMixLoc <= '1';
 			end if;
 		end if;
 
 		case vicCycle is
 		when cycleRefresh1 | cycleRefresh2 | cycleRefresh3 | cycleRefresh4 | cycleRefresh5 =>
+			fetchMixLoc <= '0';
 			if emulateRefresh then
 				vicAddrLoc <= "111111" & refreshCounter;
 			else
 				vicAddrLoc <= (others => '-');
 			end if;
 		when cycleSpriteBa1 | cycleSpriteBa2 | cycleSpriteBa3 =>
+			fetchMixLoc <= '0';
 			vicAddrLoc <= (others => '1');
 		when cycleSpriteA =>
+			fetchMixLoc <= '0';
 			if phi = '1' then
 				if MDMA_Next(to_integer(sprite)) then
 					vicAddrLoc <= MPtr & MCnt(to_integer(sprite));
@@ -516,11 +573,14 @@ vicStateMachine: process(clk)
 				vicAddrLoc <= VM & "1111111" & sprite;
 			end if;
 		when cycleSpriteB =>
+			fetchMixLoc <= '0';
 			if MDMA_Next(to_integer(sprite)) then
 				vicAddrLoc <= MPtr & MCnt(to_integer(sprite));
 			end if;
 		when others =>
-			if ECM = '1' then
+			-- 6567R8 idle slots read $3FFF, including in extended color mode.
+			if fetchECM = '1' and not (mode6567R8 = '1' and
+			   (vicCycle = cycleIdle2 or vicCycle = cycleCalcSprites)) then
 				vicAddrLoc(10 downto 9) <= "00";
 			end if;
 			if phi = '1' then
@@ -534,6 +594,27 @@ vicStateMachine: process(clk)
 	begin
 		if rising_edge(clk) then
 			vicAddrReg <= vicAddrLoc;
+			vicAddrFromReg <= vicAddrFromLoc;
+			vicAddrToReg <= vicAddrToLoc;
+			fetchMixReg <= fetchMixLoc;
+		end if;
+	end process;
+
+-- -----------------------------------------------------------------------
+-- Previous mode bits for graphics addressing
+-- -----------------------------------------------------------------------
+-- Sampled at the end of phi2. A $D011 write in phi2 of cycle N reaches
+-- BMM/ECM in phi1 of cycle N+1 (myWr_b), so during the g-access of cycle
+-- N+1 BMM/ECM hold the new value and BMMPrev/ECMPrev the old one.
+	process(clk)
+	begin
+		if rising_edge(clk) then
+			if phi = '1'
+			and enaData = '1'
+			and baSync = '0' then
+				BMMPrev <= BMM;
+				ECMPrev <= ECM;
+			end if;
 		end if;
 	end process;
 
@@ -699,16 +780,15 @@ vicStateMachine: process(clk)
 				if sprite = 7 then
 					baSprite26 <= '1';
 				end if;
-				if vicCycle = cycleRefresh1 then
+				if vicCycle = cycleIdle2 or vicCycle = cycleRefresh1 then
 					baSprite37 <= '1';
-					baSpriteLast <= baSpriteLast and baSprite37;
 				end if;
 				if vicCycle = cycleRefresh3 then
 					baSprite37 <= '1';
-					baSpriteLast <= '1';
 				end if;
 
-				if MDMA_next(0) and (vicCycle = cycleCalcSprites) then
+				if MDMA_next(0) and
+				   (vicCycle = cycleCalcSprites or vicCycle = cycleSpriteBa1) then
 					baSprite04 <= '0';
 				end if;
 				if MDMA(1) and (vicCycle = cycleSpriteBa2) then
@@ -736,7 +816,10 @@ vicStateMachine: process(clk)
 		end if;
 	end process;
 	baLoc <= baChars and baSprite04 and baSprite15 and baSprite26 and baSprite37;
-	ba_dma <= '1' when (baSpriteLast = '0' or vicCycle = cycleRefresh3) and badLine else '0';
+	-- At VIC3 the counter is about to advance. The fourth low cycle belongs to the VIC.
+	ba_write_ok <= '1' when baCnt < 3 else '0';
+	-- Sprite 0 can start DMA too late for the REU to cancel its read.
+	ba_dma <= '1' when vicCycle = cycleCalcSprites and MDMA_next(0) and not MDMA(0) else '0';
 
 -- -----------------------------------------------------------------------
 -- Address valid?
@@ -793,12 +876,10 @@ vicStateMachine: process(clk)
 					if badline then
 						rowCounter <= (others => '0');
 					end if;
-				when cycleSpriteA =>
-					-- 5. In the first phase of cycle 58, the VIC checks if RC=7. If so, the video
-					-- logic goes to idle state and VCBASE is loaded from VC (VC->VCBASE). If
-					-- the video logic is in display state afterwards (this is always the case
-					-- if there is a Bad Line Condition), RC is incremented.
-					if sprite = "000" then
+				when cycleSpriteBa2 | cycleSpriteA =>
+					-- RC/VCBASE update in cycle 58; 6567R8 sprite 0 starts one cycle later.
+					if (mode6567R8 = '1' and vicCycle = cycleSpriteBa2) or
+					   (mode6567R8 = '0' and vicCycle = cycleSpriteA and sprite = 0) then
 						if rowCounter = 7 then
 							colRestart <= colCounter;
 							idle <= '1';
@@ -810,7 +891,7 @@ vicStateMachine: process(clk)
 						end if;
 					end if;
 				when others =>
-					null;					
+					null;
 				end case;
 				if lastLineFlag then
 					-- 1. Once somewhere outside of the range of raster lines $30-$f7 (i.e.
@@ -832,7 +913,9 @@ vicStateMachine: process(clk)
 -- -----------------------------------------------------------------------
 -- X/Y Raster counter
 -- -----------------------------------------------------------------------
-cycleLast <= (vicCycle = cycleSpriteB) and (sprite = 2);
+-- 6567R8 starts the raster line with sprite 3's second data cycle.
+cycleLast <= (vicCycle = cycleSpriteA) and (sprite = 3) when mode6567R8 = '1' else
+             (vicCycle = cycleSpriteB) and (sprite = 2);
 rasterIncr <= ((((lastLineFlag and cycleLastDelay) or (not lastLineFlag and cycleLast))) and not (cycleTest and skipTest)) or (cycleTest and not skipTest);
 rasterY_next <= (others => '0') when (rasterIncr and lastLineFlag) 
                 else rasterY+1  when rasterIncr
@@ -1063,6 +1146,10 @@ calcBorders: process(clk)
 -- Pixel generator for Text/Bitmap screen
 -- -----------------------------------------------------------------------
 calcBitmap: process(clk)
+	variable prevMCM : std_logic;
+	variable prevForeground : std_logic;
+	variable holdMode : boolean;
+	variable lastScroll : unsigned(2 downto 0);
 	variable multiColor : std_logic;
 	begin
 		if rising_edge(clk) then
@@ -1080,7 +1167,12 @@ calcBitmap: process(clk)
 				-- otherwise they'll be overwritten too soon
 				if rasterXDelay(2 downto 0) = "111" then
 					waitingChar_r <= waitingChar;
-					waitingPixels_r <= waitingPixels;
+					-- The vertical border can close after this byte was fetched.
+					if TBBorder = '1' then
+						waitingPixels_r <= (others => '0');
+					else
+						waitingPixels_r <= waitingPixels;
+					end if;
 				end if;
 				
 				--
@@ -1088,14 +1180,32 @@ calcBitmap: process(clk)
 				-- otherwise shift pixels
 				if shiftLoadEna and xscroll = rasterXDelay(2 downto 0) then
 					shifting_ff <= '0';
+					lastScroll := xscroll;
 					shiftingChar <= waitingChar_r;
 					shiftingPixels <= waitingPixels_r;
 					currentPixels <= waitingPixels_r(7 downto 6);
+				elsif not shiftLoadEna and lastScroll = rasterXDelay(2 downto 0) then
+					-- The empty cell after the last fetch ends a held multicolor pair.
+					currentPixels <= "00";
+					shiftingPixels <= (others => '0');
+					shifting_ff <= '0';
 				else
 					shiftingPixels <= shiftingPixels(6 downto 0) & '0';
-					if multiColor = '0' or shifting_ff = '1' then
+					-- On entry to multicolor the first dot holds the
+					-- previous pixel, then a new pair starts.
+					if prevMCM = '0' and multiColor = '1' then
+						shifting_ff <= '1';
+					elsif multiColor = '0' or shifting_ff = '1' then
 						currentPixels <= shiftingPixels(6 downto 5);
 					end if;
+				end if;
+
+				prevMCM := MCM;
+
+				-- Hires produces one bit per dot. The next dot must not
+				-- become a color bit when multicolor decode switches first.
+				if MCM = '0' then
+					currentPixels(0) <= '0';
 				end if;
 
 				--
@@ -1104,9 +1214,59 @@ calcBitmap: process(clk)
 
 				currentPixels_d <= currentPixels;
 				shiftingChar_d <= shiftingChar;
-				MCMDelay <= MCM;
-				ECMDelay <= ECM;
-				BMMDelay <= BMM;
+				-- The color decoder sees $D016 before the shifter.
+				if reset = '1' then
+					MCMColor <= MCM;
+				elsif myWr_a = '1' and addr_r = "010110" then
+					-- Only the 8565 holds the illegal-mode and bitmap color
+					-- selects for an extra dot when multicolor turns off.
+					if vic2e = '1' or variant = "00" or di_r(4) = '1' or
+					   (ECM = '0' and (BMM = '0' or currentPixels = "00")) then
+						MCMColor <= di_r(4);
+					end if;
+				elsif myWr_b = '1' and addr_r = "010110" then
+					MCMColor <= di_r(4);
+				end if;
+
+				if reset = '1' then
+					ECMDelay <= ECM;
+					BMMDelay <= BMM;
+				elsif vic2e = '1' then
+					-- On the 8566R3 both edges take effect at the character
+					-- boundary, independent of the graphics data.
+					if rasterX(2 downto 0) = "111" then
+						ECMDelay <= ECM;
+						BMMDelay <= BMM;
+					end if;
+				elsif variant = "00" then
+					-- NMOS $D011 rises with the early write strobe. Falling
+					-- edges propagate later, after the register write.
+					if myWr_a = '1' and addr_r = "010001" then
+						ECMDelay <= ECM or di_r(6);
+						BMMDelay <= BMM or di_r(5);
+					elsif myWr_b = '1' and addr_r = "010001" then
+						if ECM = '1' then
+							BMMDelay <= di_r(5);
+						end if;
+					else
+						ECMDelay <= ECM;
+						BMMDelay <= BMM;
+					end if;
+				else
+					-- The 8565 takes an extra dot to leave an illegal ECM mode.
+					-- Approximate the data-dependent bitmap release using
+					-- foreground bits two dots apart.
+					holdMode := (ECMDelay = '1' and ECM = '0' and
+					             (BMMDelay = '1' or MCMColor = '1')) or
+					            (BMMDelay = '1' and BMM = '0' and
+					             (ECMDelay = '1' or prevForeground = currentPixels(1)));
+					if rasterX(2 downto 0) = "000" or
+					   (rasterX(2 downto 0) = "111" and not holdMode) then
+						ECMDelay <= ECM;
+						BMMDelay <= BMM;
+					end if;
+				end if;
+				prevForeground := currentPixels_d(1);
 			end if;
 
 			--
@@ -1116,7 +1276,7 @@ calcBitmap: process(clk)
 			and phi = '0' then
 				-- Store the characters until shiftregister is empty
 				waitingPixels <= (others => '0');
-				if shiftChars then
+				if shiftChars and TBBorder = '0' then
 					waitingPixels <= di;
 					waitingChar <= (others => '0');
 					if idle = '0' then
@@ -1386,7 +1546,7 @@ calcBitmap: process(clk)
 
 			-- Multicolor mode is active with MCM, but for character
 			-- mode it depends on bit3 of color ram too.
-			multiColor := MCMDelay and (BMMDelay or ECMDelay or shiftingChar_d(11));
+			multiColor := MCMColor and (BMMDelay or ECMDelay or shiftingChar_d(11));
 
 			--
 			-- Calculate color of next pixel
@@ -1406,7 +1566,7 @@ calcBitmap: process(clk)
 					when others => null;
 					end case;
 				end if;
-			elsif (MCMDelay = '0') and (BMMDelay = '0') and (ECMDelay = '1') then
+			elsif (MCMColor = '0') and (BMMDelay = '0') and (ECMDelay = '1') then
 				-- extended-color character mode
 				-- multiple background colors but only 64 characters
 				if currentPixels_d(1) = '1' then
@@ -1419,14 +1579,14 @@ calcBitmap: process(clk)
 					when others	=> null;
 					end case;
 				end if;
-			elsif emulateGraphics and (MCMDelay = '0') and (BMMDelay = '1') and (ECMDelay = '0') then
+			elsif emulateGraphics and (MCMColor = '0') and (BMMDelay = '1') and (ECMDelay = '0') then
 				-- highres bitmap mode
 				if currentPixels_d(1) = '1' then
 					pixelColor := shiftingChar_d(7 downto 4);
 				else
 					pixelColor := shiftingChar_d(3 downto 0);
 				end if;
-			elsif emulateGraphics and (MCMDelay = '1') and (BMMDelay = '1') and (ECMDelay = '0') then
+			elsif emulateGraphics and (MCMColor = '1') and (BMMDelay = '1') and (ECMDelay = '0') then
 				-- Multi-color bitmap mode
 				case currentPixels_d is
 				when "01" => pixelColor := shiftingChar_d(7 downto 4);

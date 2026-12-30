@@ -17,6 +17,7 @@ Based on FPGA64 by Peter Wendrich with heavy later modifications by different pe
 - **VIC jailbars**.
 - **VIC register $D030 video manipulation tricks** (used in some demos, e.g. RfO part 1)
 - **VDC with 16k or 64k RAM and multiple colour palettes**.
+- **Side-by-side screen mode**
 - Almost all C64 **and C128** cartridge formats (\*.CRT).
 - **Internal Function ROM support for ROMs up to 1Mb with MegaBit 128 support**
 - Direct file injection (\*.PRG) **with detection of C128 or C64 mode**.
@@ -142,7 +143,9 @@ In the *OSD*->*Hardware* menu, internal memory size can be selected as 128K or 2
 ### Video mode
 On a C128, the <kbd>40/80 Display</kbd> switch on the keyboard selects which video mode the system will boot on, or switch to when pressing the <kbd>Run stop</kbd>+<kbd>Restore</kbd> key combination.
 
-Since the MiSTer has a single video output, the video mode being shown needs to be selectable. The video output can be selected from the OSD menu or using the keyboard. Use the *OSD*->*Video Output* option to either make the video output follow the <kbd>40/80 Display</kbd> state, or select the VIC or VDC video outputs independent of the state of the <kbd>40/80 Display</kbd> switch.
+The *Audio & Video* -> *Video Out* option cycles through *Follow 40/80*, *Side-by-side*, *VIC-II*, and *VDC*. 
+
+*Follow 40/80* shows the video mode as selected by the 40/80 Display key. *Side-by-side* shows the VIC-II on the left and the VDC on the right. It follows VIC-II timing and buffers the VDC independently. The layout is 1536 pixels wide, so use an output resolution at least that wide. Side-by-side mode is optimized for standard VDC text modes.
 
 ### VDC/80 column mode
 In *OSD*->*Audio & Video* the VDC version, memory size and colour palette can be selected.
@@ -155,6 +158,8 @@ There are four colour palettes selectable for the VDC:
 * **Composite**: the black and white image on the composite pin of the DB9 TTL RGBI connector
 
 The VDC can be programmed to generate non-standard video modes that the MiSTer video scaler does not handle very well. These modes would not work with most monitors on a real C128 either. They can cause the scaler to stop working (it will usually recover when switching video output to the VIC) or produce extreme flickering on the video output.
+
+A 40-column boot leaves the VDC blank. An 80-column boot shows BASIC on the VDC and a blank green/grey VIC-II screen. Changing PAL/NTSC takes effect immediately on the VIC-II; use Run stop + Restore to let the kernal reprogram the VDC.
 
 ## Cartridges
 To load a cartridge from the OSD menu it must be in .CRT format. C64 and C128 cartridges will be detected based on the CRT header and the core will start in the correct mode.
@@ -177,6 +182,14 @@ Turbo mode can be enabled separately for each CPU. Turbo modes are mostly useful
 **8502 Speed:** `x2` mode makes the 8502 CPU always run in 2 MHz mode, equal to the standard C128 turbo mode, but with the VIC still operational. The `x3` and `x4` modes run the 8502 even faster at 3 and 4 MHz respectively.
 
 **Z80 Speed:** The Z80 in a C128 runs at 4 MHz, but is throttled half the time to give the VIC access to the system bus, effectively making it execute at 2 MHz. The `x2` speed setting runs the Z80 CPU without throtteling at the full 4 MHz.
+
+### Parallel cable
+
+The 1541 and 1571 can use a parallel cable for faster transfers with compatible software. The cable shares the User Port with RS232 and extra joysticks. Choose **Drives > Parallel Cable** in the OSD.
+
+- **Auto** (default) connects the cable during disk activity and returns the User Port to the selected expansion after about half a second of inactivity. The drive uses the cable only if the first 8 KB of its 32 KB ROM image is empty, leaving room for expansion RAM.
+- **On** keeps the cable connected even when idle or using a standard drive ROM. Use this for software such as FCOPY that needs the cable before serial disk activity. RS232 and extra User Port joysticks are unavailable in this mode.
+- **Off** disconnects the cable so the selected expansion can use the User Port even during disk activity.
 
 ### RS232
 
@@ -217,7 +230,25 @@ To get real time in GEOS, copy CP-CLOCK64-1.3 from supplied [disk](https://githu
 ### Raw GCR mode
 
 C1541/C1571 implementation works in raw GCR mode (D64/D71 format is converted to GCR and then back when saved), so some non-standard tracks are supported if G64/G71 file format is used. Support formatting and some copiers using raw track copy. Speed zones aren't supported (yet), but system follows the speed setting, so variable speed within a track should work.
-Protected disk in most cases won't work yet and still require further tuning of access times to comply with different protections.
+
+Advanced C1541/C1571 features:
+* Accurate low-level read logic based on original schematics
+* Physical disk rotation simulation
+* AGC flux events (weak bits)
+* Drive Overlay: an optional OSD showing current track and read/write activity
+
+Images mounted from inside zip files are strictly read only. For regular files, you can force write protection via the menu or by changing the file's read-only attribute. Caution: Changing the write-protect option for a drive only takes effect the next time you mount an image.
+Use the supplied empty disks for saving or copying to. Saving to a mounted (and writeable) image is done seamlessly in the background, there is no need to open the F12 Menu to force a save.
+
+The G64/G71 formats can accurately represent over 90% of original copy-protected software. However, getting protected software to load can sometimes be tricky. Always mount write protected, as some devious protections try to format your disk if they detect a copy and others even require being write protected to load. If a game fails to load, try the following steps:
+* Use the standard C64 kernal (disable fast loaders).
+* Toggle between PAL and NTSC modes via menu.
+* Try alternate dumps of the disk (alts).
+* Be patient! Some titles take a very long time to load.
+* Try multiple times (some protections are unreliable even on original hardware).
+* If all else fails, experiment with the drive speed and drive wobble settings.
+
+Note: In some cases protected disk will not work yet, or fall outside the scope of what the G64/G71 formats can accurately capture.
 
 ### "Pure" 64 mode
 

@@ -23,16 +23,31 @@ module vdc_top #(
 	input          rs,        // register select
 	input          we,        // write enable
 	input    [7:0] db_in,     // data in
-	output   [7:0] db_out,    // data out
+	output reg [7:0] db_out,  // held read result
 
 	input          lp_n,      // light pen
 
 	output         vsync,
 	output         hsync,
+	output reg     pixel_ce,
+	output reg     active_h,
+	output reg     active_v,
 	output   [3:0] rgbi
 );
 
 reg enable;
+// These enables describe the registered RGBI pixel, including double width
+// modes. Export display bounds instead of guessing them from sync timings.
+always @(posedge clk) begin
+	pixel_ce <= enable && !reset;
+	if (reset) begin
+		active_h <= 0;
+		active_v <= 0;
+	end else if (enable) begin
+		active_h <= hVisible;
+		active_v <= vVisible;
+	end
+end
 always @(posedge clk) begin
 	reg [1:0] clkdiv = 0;
 
@@ -115,6 +130,17 @@ wire	      hsync_pos;
 
 wire        busy;
 wire  		hVisible, vVisible, hdispen;
+
+// A full-height interlaced bitmap can keep fetching past VSYNC and
+// wrap through address zero. Keep the beam blank until the next field,
+// without changing the display status that software polls.
+reg blank_tail;
+always @(posedge clk) begin
+	if (reset || !vVisible)
+		blank_tail <= 0;
+	else if (vsync_pos && &reg_im && reg_text && !reg_atr && reg_vd == reg_vt && reg_vp < reg_vd)
+		blank_tail <= 1;
+end
 
 assign      vsync = vsync_pos ^ (~version & reg_vspol);
 assign      hsync = hsync_pos ^ (~version & reg_hspol);
@@ -260,7 +286,7 @@ vdc_video #(
 	.cursorV(cursorV),
 
 	.hVisible(hVisible),
-	.vVisible(vVisible),
+	.vVisible(vVisible && !blank_tail),
 	.hdispen(hdispen),
 	.blink(blink),
 	.rowbuf(rowbuf),
@@ -399,7 +425,8 @@ always @(posedge clk) begin
 					endcase
 			end
 		end
-		else begin
+		else if (enableBus) begin
+			// Capture the value before read side effects update the register file.
 			if (!rs)
 				db_out <= {~busy, lpStatus, ~vVisible, 3'b000, version, ~version};
 			else
@@ -420,8 +447,8 @@ always @(posedge clk) begin
 					13: db_out <= reg_ds[7:0];
 					14: db_out <= reg_cp[15:8];
 					15: db_out <= reg_cp[7:0];
-					16: begin db_out <= reg_lpv; if (enableBus) lpStatus <= 0; end
-					17: begin db_out <= reg_lph; if (enableBus) lpStatus <= 0; end
+					16: begin db_out <= reg_lpv; lpStatus <= 0; end
+					17: begin db_out <= reg_lph; lpStatus <= 0; end
 					18: db_out <= reg_ua[15:8];
 					19: db_out <= reg_ua[7:0];
 					20: db_out <= reg_aa[15:8];
